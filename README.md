@@ -17,7 +17,18 @@ macOS 轻量级开源工具：在外接显示器（HDMI / DisplayPort / USB-C）
 - `App/` — 菜单栏伴随应用（Swift + 纯 C 实时转发核心 + macOS 应用图标）
 - `scripts/` — 编译、安装、仅更新应用、图标生成与卸载脚本
 
-## 编译与安装
+## 直接安装（推荐）
+
+前往 [Releases](https://github.com/Battle-l/DisplayVolume/releases/latest) 下载 `DisplayVolume-v1.0.0-macos-universal.zip`（支持 Apple Silicon & Intel Mac，macOS 13+），解压后在终端运行：
+
+```bash
+cd DisplayVolume-v1.0.0
+./install.sh
+```
+
+> 注：由于未签名公证，如果 macOS 提示拦截，脚本会自动清理隔离属性；首次安装需输入一次管理员密码以安装 CoreAudio HAL 驱动并重启 `coreaudiod`。
+
+## 从源码编译与安装
 
 需要 macOS 13+ 与 Xcode / Command Line Tools：
 
