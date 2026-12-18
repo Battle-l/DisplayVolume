@@ -1,36 +1,54 @@
-# DisplayVolume
+<p align="center">
+  <img src="App/Resources/AppIconPreview.png" width="128" height="128" alt="DisplayVolume Icon" />
+</p>
 
-macOS 轻量级开源工具：在外接显示器（HDMI / DisplayPort / USB-C）时，**解锁 macOS 原生系统音量滑块**（控制中心、菜单栏、系统设置、键盘 F10/F11/F12 音量键及系统音量提示）。
+<h1 align="center">DisplayVolume</h1>
 
-## 原理与特点
+<p align="center">
+  A lightweight macOS utility that unlocks the <strong>native macOS system volume slider &amp; volume keys</strong> for external displays (HDMI / DisplayPort / USB-C).
+</p>
 
-- **原生系统滑块可用**：内置极简 CoreAudio HAL 虚拟输出驱动 (`DisplayVolume.driver`)，向系统暴露原生音量与静音控制，彻底解决外接显示器音量滑块变灰的问题。
-- **不污染麦克风列表、零权限弹窗**：纯输出型虚拟设备（0 路输入），通过只读 POSIX 共享内存无锁环形缓冲与伴随进程通信，不触发橙色麦克风指示灯，不需要麦克风 / 辅助功能 / 录屏权限。
-- **高音质零爆音**：纯 C 实时 `AUHAL` 转发引擎（4 点 Hermite 三次插值 + PI 时钟漂移自适应补偿 + 12ms 平滑增益防拉链噪声），支持 44.1 / 48 / 88.2 / 96 kHz 自动同步。
-- **空闲 0% CPU**：仅在有音频播放时唤醒转发，停止播放 2 秒后自动休眠。
-- **无感自动接管**：插上或选中外接显示器时自动接管并按显示器记忆上次音量；切换到 AirPods / 内置扬声器、拔掉显示器或退出应用时自动还原真实输出设备。
+<p align="center">
+  <strong>English</strong> | <a href="README.zh-CN.md">简体中文</a>
+</p>
 
-## 目录结构
+---
 
-- `Shared/` — HAL 驱动与伴随应用共享的无锁 POSIX 共享内存结构定义
-- `Driver/` — CoreAudio `AudioServerPlugIn` 虚拟音频驱动（纯 C，零外部依赖）
-- `App/` — 菜单栏伴随应用（Swift + 纯 C 实时转发核心 + macOS 应用图标）
-- `scripts/` — 编译、安装、仅更新应用、图标生成与卸载脚本
+## Why DisplayVolume?
 
-## 直接安装（推荐）
+When outputting audio to an external monitor over HDMI, DisplayPort, or USB-C on macOS, Apple's built-in display audio driver does not expose a CoreAudio volume control — leaving the Control Center volume slider, menu bar slider, System Settings slider, and keyboard volume keys (`F10` / `F11` / `F12`) greyed out.
 
-前往 [Releases](https://github.com/Battle-l/DisplayVolume/releases/latest) 下载 `DisplayVolume-v1.0.0-macos-universal.zip`（支持 Apple Silicon & Intel Mac，macOS 13+），解压后在终端运行：
+**DisplayVolume** solves this cleanly at the CoreAudio HAL level without relying on flaky DDC/CI monitor support or third-party overlay HUDs.
+
+## Features
+
+- **True Native Volume Control**: Installs a minimal CoreAudio HAL virtual output driver (`DisplayVolume.driver`) that exposes native master volume (`-60 dB` to `0 dB` perceptual taper) and mute controls — Control Center, System Settings, Touch Bar, AppleScript, and keyboard volume keys all work natively.
+- **Zero Microphone Pollution & Zero Privacy Prompts**: Output-only virtual audio device (0 input channels) communicating with the companion app over a read-only lock-free POSIX shared-memory ring buffer. Never shows up as a microphone, never triggers the orange macOS microphone indicator, and requires **no** Microphone, Accessibility, or Screen Recording permissions.
+- **Glitch-Free, Low-Latency Audio**: Real-time C audio forwarder (`AUHAL`) with 4-point Hermite cubic interpolation, PI clock-drift compensation (no clicks or pops even over hours of playback), 12 ms smooth gain de-zippering, and automatic 44.1 / 48 / 88.2 / 96 kHz sample-rate matching.
+- **0% CPU When Idle**: Automatically wakes when audio starts playing and puts hardware forwarding to sleep 2 seconds after playback stops.
+- **Seamless Auto-Takeover**: Automatically proxies external displays lacking native volume control, remembers per-monitor volume levels, and cleanly restores your real output device when switching to AirPods / Built-in Speakers, unplugging the monitor, or quitting the app.
+
+## Project Structure
+
+- `Shared/` — Lock-free POSIX shared-memory ring buffer layout shared between the HAL driver and companion app
+- `Driver/` — Pure C CoreAudio `AudioServerPlugIn` virtual audio driver (zero external dependencies)
+- `App/` — Lightweight menu bar companion app (Swift + real-time C `AUHAL` forwarding engine + macOS app icon)
+- `scripts/` — Build, install, app-only update, universal release packaging, icon generation, and uninstall scripts
+
+## Quick Install (Recommended)
+
+Download `DisplayVolume-v1.0.0-macos-universal.zip` (Apple Silicon & Intel, macOS 13+) from [Releases](https://github.com/Battle-l/DisplayVolume/releases/latest), unzip it, and run:
 
 ```bash
 cd DisplayVolume-v1.0.0
 ./install.sh
 ```
 
-> 注：由于未签名公证，如果 macOS 提示拦截，脚本会自动清理隔离属性；首次安装需输入一次管理员密码以安装 CoreAudio HAL 驱动并重启 `coreaudiod`。
+> Note: Since the release is ad-hoc signed rather than Apple-notarized, `install.sh` clears quarantine attributes automatically. One-time administrator (`sudo`) authentication is required to install `DisplayVolume.driver` into `/Library/Audio/Plug-Ins/HAL/` and restart `coreaudiod`.
 
-## 从源码编译与安装
+## Build from Source
 
-需要 macOS 13+ 与 Xcode / Command Line Tools：
+Requires macOS 13+ and Xcode / Command Line Tools:
 
 ```bash
 git clone https://github.com/Battle-l/DisplayVolume.git
@@ -39,16 +57,16 @@ cd DisplayVolume
 ./scripts/install.sh
 ```
 
-> 安装过程仅需输入一次管理员密码，用于将 `DisplayVolume.driver` 安装到 `/Library/Audio/Plug-Ins/HAL/` 并重启 `coreaudiod`。
-
-如果仅修改了伴随应用或图标（未改动驱动），可运行以下脚本快速更新（无需重启 `coreaudiod`）：
+If you only modified the menu bar app or icon (without changing the HAL driver), you can update the app without restarting `coreaudiod`:
 
 ```bash
 ./scripts/update-app.sh
 ```
 
-## 卸载
+## Uninstall
 
 ```bash
 ./scripts/uninstall.sh
 ```
+
+This gracefully stops `DisplayVolume.app` (restoring your native audio output), removes the Login Item LaunchAgent, deletes `/Applications/DisplayVolume.app`, removes `/Library/Audio/Plug-Ins/HAL/DisplayVolume.driver`, and restarts `coreaudiod`.
