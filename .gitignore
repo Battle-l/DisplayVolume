@@ -1,0 +1,11 @@
+# Build artifacts
+build/
+*.o
+*.d
+*.iconset/
+
+# macOS
+.DS_Store
+._*
+*.swp
+*~
