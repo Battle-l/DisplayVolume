@@ -57,12 +57,16 @@ final class AudioProxyController {
     private(set) var activeTargetUID: String?
     private(set) var activeTargetName: String?
     private var lastNativeDeviceUID: String?
+    private var pausedTargetUID: String?
+    private var lastKnownSHMSessionID: UInt64 = 0
+    private var needsVirtualStateResync = false
 
     private var idleStopWorkItem: DispatchWorkItem?
     private var isSwitchingDefault = false
     private var listeningVirtualDeviceID: AudioDeviceID = kAudioObjectUnknown
     private var virtualIOListenerBlock: AudioObjectPropertyListenerBlock?
     private var virtualVolumeListenerBlock: AudioObjectPropertyListenerBlock?
+    private var virtualMuteListenerBlock: AudioObjectPropertyListenerBlock?
     private var listeningTargetDeviceID: AudioDeviceID = kAudioObjectUnknown
     private var targetRateListenerBlock: AudioObjectPropertyListenerBlock?
     private var systemDevicesListenerBlock: AudioObjectPropertyListenerBlock?
@@ -74,12 +78,14 @@ final class AudioProxyController {
     private let keyAutoTakeover = "autoTakeoverExternalDisplay"
     private let keyHideWhenNoDisplay = "hideVirtualWhenNoDisplay"
     private let keySavedVolumePrefix = "savedVolume_"
+    private let keySavedMutePrefix = "savedMute_"
 
     var autoTakeoverEnabled: Bool {
         get { defaults.object(forKey: keyAutoTakeover) as? Bool ?? true }
         set {
             defaults.set(newValue, forKey: keyAutoTakeover)
             if newValue {
+                pausedTargetUID = nil
                 evaluateRouting(allowAutoTakeover: true)
             }
             notifyChanged()
@@ -141,12 +147,23 @@ final class AudioProxyController {
 
         // If system default is currently our virtual proxy, switch back to real hardware so user never loses audio
         let currentDefault = CoreAudioHelper.getDefaultOutputDevice()
-        if virtualDeviceID != kAudioObjectUnknown && currentDefault == virtualDeviceID {
-            if let targetUID = activeTargetUID,
-               let targetDev = outputDevices.first(where: { $0.uid == targetUID }) {
-                _ = CoreAudioHelper.setDefaultOutputDevice(targetDev.id)
-            } else if let fallback = pickFallbackNativeDevice() {
-                _ = CoreAudioHelper.setDefaultOutputDevice(fallback.id)
+        let currentSysDefault = CoreAudioHelper.getDefaultSystemOutputDevice()
+        if virtualDeviceID != kAudioObjectUnknown &&
+           (currentDefault == virtualDeviceID || currentSysDefault == virtualDeviceID) {
+            let restoreTarget: AudioDeviceInfo? = {
+                if let targetUID = activeTargetUID,
+                   let targetDev = outputDevices.first(where: { $0.uid == targetUID }) {
+                    return targetDev
+                }
+                return pickFallbackNativeDevice()
+            }()
+            if let restoreDev = restoreTarget {
+                if currentDefault == virtualDeviceID {
+                    _ = CoreAudioHelper.setDefaultOutputDevice(restoreDev.id)
+                }
+                if currentSysDefault == virtualDeviceID {
+                    _ = CoreAudioHelper.setDefaultSystemOutputDevice(restoreDev.id)
+                }
             }
             CoreAudioHelper.setVirtualDeviceName(virtualDeviceID, name: Self.defaultDeviceName)
             CoreAudioHelper.setVirtualDeviceHidden(virtualDeviceID, hidden: false)
@@ -162,6 +179,7 @@ final class AudioProxyController {
     func proxyDevice(uid: String) {
         guard virtualDeviceID != kAudioObjectUnknown else { return }
         guard let target = outputDevices.first(where: { $0.uid == uid && !$0.isVirtualProxy }) else { return }
+        pausedTargetUID = nil
         activateProxy(for: target)
     }
 
@@ -176,8 +194,10 @@ final class AudioProxyController {
             outputDevices.first(where: { $0.uid == uid })
         }
 
+        pausedTargetUID = activeTargetUID
         activeTargetUID = nil
         activeTargetName = nil
+        removeTargetDeviceListeners()
 
         if virtualDeviceID != kAudioObjectUnknown {
             CoreAudioHelper.setVirtualDeviceName(virtualDeviceID, name: Self.defaultDeviceName)
@@ -185,7 +205,7 @@ final class AudioProxyController {
 
         if let target = targetToRestore {
             isSwitchingDefault = true
-            _ = CoreAudioHelper.setDefaultOutputDevice(target.id)
+            restoreDefaultAndSystemOutput(to: target.id)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
                 self?.isSwitchingDefault = false
                 self?.refreshDevices()
@@ -215,9 +235,27 @@ final class AudioProxyController {
                            CoreAudioHelper.translateUIDToDevice(Self.virtualDeviceUID)
         virtualDeviceID = foundVirtual
 
+        if let paused = pausedTargetUID,
+           !all.contains(where: { $0.uid == paused }) {
+            pausedTargetUID = nil
+        }
+
         if virtualDeviceID != kAudioObjectUnknown {
+            var shmSessionChanged = false
             if let eng = engine {
                 _ = dv_engine_open_shm(eng)
+                let sid = dv_engine_shm_session_id(eng)
+                if sid != 0 && sid != lastKnownSHMSessionID {
+                    if lastKnownSHMSessionID != 0 {
+                        shmSessionChanged = true
+                    }
+                    lastKnownSHMSessionID = sid
+                }
+            }
+            if shmSessionChanged {
+                needsVirtualStateResync = true
+                removeVirtualDeviceListeners()
+                removeTargetDeviceListeners()
             }
             attachVirtualDeviceListenersIfNeeded(virtualDeviceID)
         } else {
@@ -244,13 +282,17 @@ final class AudioProxyController {
             if let targetUID = activeTargetUID,
                let target = outputDevices.first(where: { $0.uid == targetUID }) {
                 activeTargetName = target.name
+                if needsVirtualStateResync {
+                    needsVirtualStateResync = false
+                    applyVirtualDeviceState(for: target)
+                }
                 attachTargetRateListener(target.id)
                 syncForwardingRunningState(for: target)
                 return
             }
 
             // Target was unplugged or not chosen yet -> try picking a connected external display
-            if let ext = outputDevices.first(where: { $0.isExternalDisplay && $0.needsVolumeProxy }) {
+            if let ext = outputDevices.first(where: { $0.isExternalDisplay && $0.needsVolumeProxy && $0.uid != pausedTargetUID }) {
                 activateProxy(for: ext)
                 return
             }
@@ -265,7 +307,7 @@ final class AudioProxyController {
 
             if let fallback = pickFallbackNativeDevice() {
                 isSwitchingDefault = true
-                _ = CoreAudioHelper.setDefaultOutputDevice(fallback.id)
+                restoreDefaultAndSystemOutput(to: fallback.id)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
                     self?.isSwitchingDefault = false
                     self?.refreshDevices()
@@ -282,7 +324,11 @@ final class AudioProxyController {
             return
         }
 
-        if currentDev.isExternalDisplay && currentDev.needsVolumeProxy && allowAutoTakeover {
+        if currentDev.uid != pausedTargetUID {
+            pausedTargetUID = nil
+        }
+
+        if currentDev.isExternalDisplay && currentDev.needsVolumeProxy && allowAutoTakeover && currentDev.uid != pausedTargetUID {
             logger.info("Auto-taking over external display: \(currentDev.name, privacy: .public)")
             activateProxy(for: currentDev)
             return
@@ -308,22 +354,11 @@ final class AudioProxyController {
     private func activateProxy(for target: AudioDeviceInfo) {
         guard virtualDeviceID != kAudioObjectUnknown else { return }
 
-        // Ensure virtual device is visible before setting as default
-        CoreAudioHelper.setVirtualDeviceHidden(virtualDeviceID, hidden: false)
-
         activeTargetUID = target.uid
         activeTargetName = target.name
+        needsVirtualStateResync = false
 
-        // Update virtual device display name so Control Center shows the monitor name clearly
-        let proxyDisplayName = "\(target.name) (系统音量)"
-        CoreAudioHelper.setVirtualDeviceName(virtualDeviceID, name: proxyDisplayName)
-
-        // Match sample rate if supported by HAL driver
-        syncVirtualSampleRate(to: target.sampleRate)
-
-        // Restore per-monitor saved volume (default 0.50 on first encounter)
-        let savedVol = loadSavedVolume(for: target.uid)
-        CoreAudioHelper.setDeviceVolume(virtualDeviceID, scalar: savedVol)
+        applyVirtualDeviceState(for: target)
 
         attachTargetRateListener(target.id)
 
@@ -408,6 +443,26 @@ final class AudioProxyController {
         return outputDevices.first(where: { !$0.isVirtualProxy && $0.hasNativeVolumeControl })
     }
 
+    private func applyVirtualDeviceState(for target: AudioDeviceInfo) {
+        guard virtualDeviceID != kAudioObjectUnknown else { return }
+        CoreAudioHelper.setVirtualDeviceHidden(virtualDeviceID, hidden: false)
+        let proxyDisplayName = "\(target.name) (系统音量)"
+        CoreAudioHelper.setVirtualDeviceName(virtualDeviceID, name: proxyDisplayName)
+        syncVirtualSampleRate(to: target.sampleRate)
+        let savedVol = loadSavedVolume(for: target.uid)
+        CoreAudioHelper.setDeviceVolume(virtualDeviceID, scalar: savedVol)
+        let savedMute = loadSavedMute(for: target.uid)
+        CoreAudioHelper.setDeviceMuted(virtualDeviceID, muted: savedMute)
+    }
+
+    private func restoreDefaultAndSystemOutput(to targetID: AudioDeviceID) {
+        _ = CoreAudioHelper.setDefaultOutputDevice(targetID)
+        if virtualDeviceID != kAudioObjectUnknown &&
+           CoreAudioHelper.getDefaultSystemOutputDevice() == virtualDeviceID {
+            _ = CoreAudioHelper.setDefaultSystemOutputDevice(targetID)
+        }
+    }
+
     private func loadSavedVolume(for uid: String) -> Float {
         let key = keySavedVolumePrefix + uid
         if let val = defaults.object(forKey: key) as? Float {
@@ -420,6 +475,17 @@ final class AudioProxyController {
         guard let uid = activeTargetUID, virtualDeviceID != kAudioObjectUnknown else { return }
         if let vol = CoreAudioHelper.getDeviceVolume(virtualDeviceID) {
             defaults.set(vol, forKey: keySavedVolumePrefix + uid)
+        }
+    }
+
+    private func loadSavedMute(for uid: String) -> Bool {
+        return defaults.bool(forKey: keySavedMutePrefix + uid)
+    }
+
+    private func saveCurrentMuteForActiveTarget() {
+        guard let uid = activeTargetUID, virtualDeviceID != kAudioObjectUnknown else { return }
+        if let muted = CoreAudioHelper.getDeviceMuted(virtualDeviceID) {
+            defaults.set(muted, forKey: keySavedMutePrefix + uid)
         }
     }
 
@@ -511,6 +577,19 @@ final class AudioProxyController {
         virtualVolumeListenerBlock = volBlock
         AudioObjectAddPropertyListenerBlock(deviceID, &volAddr, DispatchQueue.main, volBlock)
 
+        var muteAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyMute,
+            mScope: kAudioObjectPropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let muteBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self = self else { return }
+            self.saveCurrentMuteForActiveTarget()
+            self.notifyChanged()
+        }
+        virtualMuteListenerBlock = muteBlock
+        AudioObjectAddPropertyListenerBlock(deviceID, &muteAddr, DispatchQueue.main, muteBlock)
+
         listeningVirtualDeviceID = deviceID
     }
 
@@ -534,6 +613,15 @@ final class AudioProxyController {
             )
             AudioObjectRemovePropertyListenerBlock(dev, &addr, DispatchQueue.main, block)
             virtualVolumeListenerBlock = nil
+        }
+        if let block = virtualMuteListenerBlock {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyMute,
+                mScope: kAudioObjectPropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(dev, &addr, DispatchQueue.main, block)
+            virtualMuteListenerBlock = nil
         }
         listeningVirtualDeviceID = kAudioObjectUnknown
     }
@@ -632,20 +720,23 @@ enum CoreAudioHelper {
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
-        var ref: Unmanaged<CFString> = Unmanaged.passUnretained(uid as CFString)
-        var deviceID: AudioDeviceID = kAudioObjectUnknown
-        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-        let err = withUnsafePointer(to: &ref) { ptr in
-            AudioObjectGetPropertyData(
-                AudioObjectID(kAudioObjectSystemObject),
-                &addr,
-                UInt32(MemoryLayout<Unmanaged<CFString>>.size),
-                ptr,
-                &size,
-                &deviceID
-            )
+        let cfUID = uid as CFString
+        return withExtendedLifetime(cfUID) {
+            var ref: Unmanaged<CFString> = Unmanaged.passUnretained(cfUID)
+            var deviceID: AudioDeviceID = kAudioObjectUnknown
+            var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+            let err = withUnsafePointer(to: &ref) { ptr in
+                AudioObjectGetPropertyData(
+                    AudioObjectID(kAudioObjectSystemObject),
+                    &addr,
+                    UInt32(MemoryLayout<Unmanaged<CFString>>.size),
+                    ptr,
+                    &size,
+                    &deviceID
+                )
+            }
+            return (err == noErr) ? deviceID : kAudioObjectUnknown
         }
-        return (err == noErr) ? deviceID : kAudioObjectUnknown
     }
 
     static func getDefaultOutputDevice() -> AudioDeviceID {
@@ -796,15 +887,42 @@ enum CoreAudioHelper {
         _ = AudioObjectSetPropertyData(deviceID, &addr, 0, nil, UInt32(MemoryLayout<Float32>.size), &vol)
     }
 
+    static func getDeviceMuted(_ deviceID: AudioDeviceID) -> Bool? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyMute,
+            mScope: kAudioObjectPropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var val: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &val) == noErr else {
+            return nil
+        }
+        return val != 0
+    }
+
+    static func setDeviceMuted(_ deviceID: AudioDeviceID, muted: Bool) {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyMute,
+            mScope: kAudioObjectPropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var val: UInt32 = muted ? 1 : 0
+        _ = AudioObjectSetPropertyData(deviceID, &addr, 0, nil, UInt32(MemoryLayout<UInt32>.size), &val)
+    }
+
     static func setVirtualDeviceName(_ deviceID: AudioDeviceID, name: String) {
         var addr = AudioObjectPropertyAddress(
             mSelector: AudioObjectPropertySelector(kDVPropertyDeviceNameOverride),
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
-        var ref: Unmanaged<CFString> = Unmanaged.passUnretained(name as CFString)
-        withUnsafePointer(to: &ref) { ptr in
-            _ = AudioObjectSetPropertyData(deviceID, &addr, 0, nil, UInt32(MemoryLayout<Unmanaged<CFString>>.size), ptr)
+        let cfName = name as CFString
+        withExtendedLifetime(cfName) {
+            var ref: Unmanaged<CFString> = Unmanaged.passUnretained(cfName)
+            withUnsafePointer(to: &ref) { ptr in
+                _ = AudioObjectSetPropertyData(deviceID, &addr, 0, nil, UInt32(MemoryLayout<Unmanaged<CFString>>.size), ptr)
+            }
         }
     }
 
@@ -814,9 +932,12 @@ enum CoreAudioHelper {
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
-        var ref: Unmanaged<CFBoolean> = Unmanaged.passUnretained(hidden ? kCFBooleanTrue : kCFBooleanFalse)
-        withUnsafePointer(to: &ref) { ptr in
-            _ = AudioObjectSetPropertyData(deviceID, &addr, 0, nil, UInt32(MemoryLayout<Unmanaged<CFBoolean>>.size), ptr)
+        let cfBool: CFBoolean = hidden ? kCFBooleanTrue : kCFBooleanFalse
+        withExtendedLifetime(cfBool) {
+            var ref: Unmanaged<CFBoolean> = Unmanaged.passUnretained(cfBool)
+            withUnsafePointer(to: &ref) { ptr in
+                _ = AudioObjectSetPropertyData(deviceID, &addr, 0, nil, UInt32(MemoryLayout<Unmanaged<CFBoolean>>.size), ptr)
+            }
         }
     }
 

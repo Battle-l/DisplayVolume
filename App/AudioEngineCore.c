@@ -25,7 +25,8 @@ struct DVEngine {
     uint32_t                maxWriteBurst;
     double                  readPos;
     bool                    primed;
-    double                  avgAvailFrames;
+    double                  avgAvail1;
+    double                  avgAvail2;
     double                  driftIntegral;
     float                   currentGain;
     float                   lastOutL;
@@ -100,10 +101,11 @@ static OSStatus DV_RenderCallback(void*                       inRefCon,
     }
 
     uint32_t ioRunning     = dv_load_u32(&shm->io_running);
-    uint32_t epoch         = dv_load_u32(&shm->stream_epoch);
+    uint32_t epochBefore   = dv_load_u32(&shm->stream_epoch);
     uint32_t srcRateU32    = dv_load_u32(&shm->sample_rate);
     uint32_t shmBurst      = dv_load_u32(&shm->io_buffer_frames);
     uint64_t writeIdx      = dv_load_u64(&shm->write_frame_index);
+    uint32_t epoch         = dv_load_u32(&shm->stream_epoch);
     float    volScalar     = dv_load_float(&shm->volume_bits);
     uint32_t muted         = dv_load_u32(&shm->muted);
 
@@ -115,7 +117,7 @@ static OSStatus DV_RenderCallback(void*                       inRefCon,
     float gainAlpha = 1.0f - expf(-1.0f / (float)(0.012 * dstRate));
     float targetGain = DV_ScalarToLinearGain(volScalar, muted);
 
-    if (ioRunning == 0 || writeIdx == 0) {
+    if (ioRunning == 0 || writeIdx == 0 || epoch != epochBefore) {
         eng->primed = false;
         eng->driftIntegral = 0.0;
         eng->lastSeenWriteIdx = 0;
@@ -148,29 +150,42 @@ static OSStatus DV_RenderCallback(void*                       inRefCon,
     eng->lastSeenWriteIdx = writeIdx;
 
     /*
-     * Adaptive target ring-buffer depth:
-     * Two asynchronous block-IO threads (writer burst W, reader burst R) have a natural
-     * sawtooth swing of W + R frames even before OS scheduling jitter. Sizing targetFrames
-     * to max(35ms, W + R + 15ms) guarantees zero underruns across 512..4096-frame apps
-     * (Safari, Chrome, Music, Bilibili, etc.) while keeping latency imperceptible.
+     * Adaptive target ring-buffer depth accounting for block-IO sawtooth geometry:
+     * Across arbitrary initial writer/reader phase offsets, the zero-drift mean of avail
+     * can sit anywhere within ±0.5 * max(W, R) of the primed operating point.
+     * Sizing deadband to cover that phase span keeps corr == 0 (bit-exact) at zero drift,
+     * while sizing targetMean = R + jitterMargin + 0.5*W + deadband guarantees that even
+     * at the lower deadband edge, the sawtooth trough stays >= R + jitterMargin.
      */
     double readSrcFrames = (double)inNumberFrames * baseRatio;
+    double writeBurst = (double)eng->maxWriteBurst;
     double jitterMargin = srcRate * 0.015;
     if (jitterMargin < 512.0) jitterMargin = 512.0;
 
-    double targetFrames = (double)eng->maxWriteBurst + readSrcFrames + jitterMargin;
+    double maxBlock = (writeBurst > readSrcFrames) ? writeBurst : readSrcFrames;
+    double deadband = 0.55 * maxBlock + srcRate * 0.003;
+
+    double targetMean = readSrcFrames + jitterMargin + 0.5 * writeBurst + deadband;
     double minTarget = srcRate * 0.035;
-    if (targetFrames < minTarget) targetFrames = minTarget;
-    if (targetFrames > (double)(DV_RING_FRAMES / 4)) targetFrames = (double)(DV_RING_FRAMES / 4);
+    if (targetMean < minTarget) targetMean = minTarget;
+    if (targetMean > (double)(DV_RING_FRAMES / 4)) targetMean = (double)(DV_RING_FRAMES / 4);
+
+    double primePeak = targetMean;
+    if (primePeak < readSrcFrames + jitterMargin + writeBurst) {
+        primePeak = readSrcFrames + jitterMargin + writeBurst;
+    }
+    if (primePeak > (double)(DV_RING_FRAMES / 3)) primePeak = (double)(DV_RING_FRAMES / 3);
 
     if (!eng->primed) {
-        if ((double)writeIdx < targetFrames + 4.0) {
+        if ((double)writeIdx < primePeak + 4.0) {
             DV_FadeOutTail(out, inNumberFrames, &eng->lastOutL, &eng->lastOutR);
             return noErr;
         }
-        eng->readPos = (double)writeIdx - targetFrames;
+        eng->readPos = (double)writeIdx - primePeak;
         if (eng->readPos < 2.0) eng->readPos = 2.0;
-        eng->avgAvailFrames = (double)writeIdx - eng->readPos;
+        double initAvail = (double)writeIdx - eng->readPos;
+        eng->avgAvail1 = initAvail;
+        eng->avgAvail2 = initAvail;
         eng->driftIntegral = 0.0;
         eng->primed = true;
         eng->fadeInRemaining = 128;
@@ -179,15 +194,16 @@ static OSStatus DV_RenderCallback(void*                       inRefCon,
     double avail = (double)writeIdx - eng->readPos;
 
     /* Recover cleanly from large lag (e.g. sleep/wake) */
-    double maxAllowedAvail = targetFrames * 2.5;
+    double maxAllowedAvail = primePeak + writeBurst * 2.5;
     if (maxAllowedAvail < srcRate * 0.35) maxAllowedAvail = srcRate * 0.35;
     if (maxAllowedAvail > (double)(DV_RING_FRAMES / 2)) maxAllowedAvail = (double)(DV_RING_FRAMES / 2);
 
     if (avail > maxAllowedAvail) {
-        eng->readPos = (double)writeIdx - targetFrames;
+        eng->readPos = (double)writeIdx - primePeak;
         if (eng->readPos < 2.0) eng->readPos = 2.0;
         avail = (double)writeIdx - eng->readPos;
-        eng->avgAvailFrames = avail;
+        eng->avgAvail1 = avail;
+        eng->avgAvail2 = avail;
         eng->driftIntegral = 0.0;
         eng->fadeInRemaining = 128;
         __atomic_fetch_add(&eng->overflows, 1, __ATOMIC_RELAXED);
@@ -203,15 +219,19 @@ static OSStatus DV_RenderCallback(void*                       inRefCon,
     }
 
     /*
-     * Slow, deadbanded PI drift compensation:
-     * - Uses slow EMA (alpha=0.004) so block-IO sawtooth never causes FM warble.
-     * - Inside deadband (±0.25 * maxWriteBurst), corr = 0 -> exact bit-transparent ratio.
-     * - Clamped to ±0.15% (±1500 ppm, completely pitch-imperceptible).
+     * Time-normalized, overdamped (zeta ~ 1.1) PI clock-drift compensation:
+     * - 2-pole cascaded EMA (tau = 1.0s each) attenuates 4096-frame block sawtooth >5000x
+     *   to <0.4 frames of ripple without adding loop phase lag.
+     * - Inside deadband, corr = 0 -> exact bit-transparent ratio at zero drift.
+     * - Normalized by callback duration dt and srcRate so damping is invariant across all
+     *   sample rates (44.1..96 kHz) and callback buffer sizes (128..2048 frames).
      */
-    eng->avgAvailFrames = 0.996 * eng->avgAvailFrames + 0.004 * avail;
-    double rawErr = eng->avgAvailFrames - targetFrames;
-    double deadband = (double)eng->maxWriteBurst * 0.6;
-    if (deadband < 256.0) deadband = 256.0;
+    double dt = (double)inNumberFrames / dstRate;
+    double emaAlpha = 1.0 - exp(-dt / 1.0);
+    eng->avgAvail1 += (avail - eng->avgAvail1) * emaAlpha;
+    eng->avgAvail2 += (eng->avgAvail1 - eng->avgAvail2) * emaAlpha;
+
+    double rawErr = eng->avgAvail2 - targetMean;
 
     double effErr = 0.0;
     if (rawErr > deadband) {
@@ -220,11 +240,12 @@ static OSStatus DV_RenderCallback(void*                       inRefCon,
         effErr = rawErr + deadband;
     }
 
-    eng->driftIntegral = DV_ClampD(eng->driftIntegral + effErr * 2.0e-9, -0.0012, 0.0012);
-    double corr = DV_ClampD(effErr * 5.0e-7 + eng->driftIntegral, -0.0015, 0.0015);
+    double errSec = effErr / srcRate;
+    eng->driftIntegral = DV_ClampD(eng->driftIntegral + errSec * 0.0020 * dt, -0.0015, 0.0015);
+    double corr = DV_ClampD(errSec * 0.10 + eng->driftIntegral, -0.0020, 0.0020);
     double step = baseRatio * (1.0 + corr);
 
-    dv_store_float(&eng->lastLatencyMsBits, (float)(avail * 1000.0 / srcRate));
+    dv_store_float(&eng->lastLatencyMsBits, (float)(eng->avgAvail2 * 1000.0 / srcRate));
 
     const float* ring = shm->samples;
     double pos = eng->readPos;
@@ -353,6 +374,10 @@ bool dv_engine_open_shm(DVEngine* eng) {
 
 bool dv_engine_is_shm_connected(DVEngine* eng) {
     return (eng && eng->shm && eng->shm->magic == DV_SHM_MAGIC);
+}
+
+uint64_t dv_engine_shm_session_id(DVEngine* eng) {
+    return (eng && eng->shm && eng->shm->magic == DV_SHM_MAGIC) ? eng->shmSessionID : 0;
 }
 
 bool dv_engine_start(DVEngine* eng, AudioDeviceID targetDeviceID) {

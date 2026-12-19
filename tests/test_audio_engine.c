@@ -111,6 +111,83 @@ static int run_case(double srcRate, double dstRate, uint32_t wChunk, uint32_t rC
     return ok ? 0 : 1;
 }
 
+static int run_long_drift_case(double srcRate, double dstRate, uint32_t wChunk, uint32_t rChunk,
+                               double jitterMs, double driftPpm, int durationSec) {
+    DisplayVolumeSHM* shm = calloc(1, sizeof(DisplayVolumeSHM));
+    shm->magic = DV_SHM_MAGIC;
+    shm->version = DV_SHM_VERSION;
+    shm->session_id = 1;
+    shm->channels = 2;
+    dv_store_u32(&shm->sample_rate, (uint32_t)srcRate);
+    dv_store_float(&shm->volume_bits, 1.0f);
+    dv_store_u32(&shm->muted, 0);
+    dv_store_u32(&shm->io_running, 1);
+    dv_store_u32(&shm->stream_epoch, 1);
+
+    DVEngine eng;
+    memset(&eng, 0, sizeof(eng));
+    eng.shm = shm;
+    eng.targetSampleRate = dstRate;
+    eng.maxWriteBurst = 512;
+    eng.running = true;
+
+    uint64_t writeIdx = 0;
+    double srcTime = 0.0;
+    double dstTime = 0.003;
+    double dstClockScale = 1.0 + driftPpm * 1e-6;
+    int totalBlocks = (int)(((double)durationSec * dstRate) / (double)rChunk);
+    float* outBuf = calloc((size_t)rChunk * 2, sizeof(float));
+
+    uint32_t rng = 67891u;
+    double minAvail = 1e12, maxAvail = -1e12;
+    int blocksRun = 0;
+    while (blocksRun < totalBlocks) {
+        rng = rng * 1664525u + 1013904223u;
+        double jit = ((double)(rng >> 16) / 65535.0 - 0.5) * 2.0 * (jitterMs / 1000.0);
+        if (srcTime + jit <= dstTime) {
+            for (uint32_t i = 0; i < wChunk; ++i) {
+                uint32_t pos = (uint32_t)((writeIdx + i) & DV_RING_MASK);
+                float s = (float)sin(2.0 * M_PI * 440.0 * ((double)(writeIdx + i) / srcRate));
+                shm->samples[pos * 2]     = s;
+                shm->samples[pos * 2 + 1] = s;
+            }
+            writeIdx += wChunk;
+            dv_store_u32(&shm->io_buffer_frames, wChunk);
+            dv_store_u64(&shm->write_frame_index, writeIdx);
+            srcTime += (double)wChunk / srcRate;
+        } else {
+            AudioBufferList abl;
+            abl.mNumberBuffers = 1;
+            abl.mBuffers[0].mNumberChannels = 2;
+            abl.mBuffers[0].mDataByteSize = rChunk * 2 * sizeof(float);
+            abl.mBuffers[0].mData = outBuf;
+            AudioUnitRenderActionFlags flags = 0;
+            AudioTimeStamp ts;
+            memset(&ts, 0, sizeof(ts));
+            DV_RenderCallback(&eng, &flags, &ts, 0, rChunk, &abl);
+            if (eng.primed && blocksRun > 200) {
+                double av = (double)writeIdx - eng.readPos;
+                if (av < minAvail) minAvail = av;
+                if (av > maxAvail) maxAvail = av;
+            }
+            dstTime += ((double)rChunk / dstRate) * dstClockScale;
+            blocksRun++;
+        }
+    }
+
+    double neededSrc = ((double)rChunk * (srcRate / dstRate)) * 1.005 + 4.0;
+    bool ok = (eng.underruns == 0 && eng.overflows == 0 && minAvail > neededSrc);
+
+    printf("[LONG %4ds %.0f->%.0f w=%4u r=%4u jit=%3.1fms drift=%+5.0fppm] u=%llu o=%llu avail=[%4.0f..%4.0f] avg=%4.0f int=%+.6f %s\n",
+           durationSec, srcRate, dstRate, wChunk, rChunk, jitterMs, driftPpm,
+           eng.underruns, eng.overflows, minAvail, maxAvail, eng.avgAvail2, eng.driftIntegral,
+           ok ? "PASS" : "FAIL");
+
+    free(outBuf);
+    free(shm);
+    return ok ? 0 : 1;
+}
+
 int main(void) {
     int fails = 0;
     fails += run_case(48000, 48000,  512,  512, 0.0, 0.5,    0.0, true);
@@ -124,5 +201,14 @@ int main(void) {
     fails += run_case(44100, 48000,  512,  512, 5.0, 1.0,    0.0, true);
     fails += run_case(48000, 48000,  512,  512, 3.0, 2.0, -100.0, true);
     fails += run_case(48000, 48000,  512,  512, 7.0, 2.0, +100.0, true);
+
+    /* Long-duration clock-drift stability regression tests (30-60 min simulated playback) */
+    fails += run_long_drift_case(48000, 48000,  512, 512, 1.5, +150.0, 1800);
+    fails += run_long_drift_case(48000, 48000,  512, 512, 1.5, -150.0, 1800);
+    fails += run_long_drift_case(48000, 48000, 4096, 512, 1.5, +150.0, 3600);
+    fails += run_long_drift_case(48000, 48000, 4096, 512, 1.5, -150.0, 3600);
+    fails += run_long_drift_case(48000, 48000, 4096, 256, 1.5, -150.0, 1800);
+    fails += run_long_drift_case(48000, 48000,  512, 512, 2.0, +500.0, 1800);
+    fails += run_long_drift_case(48000, 48000,  512, 512, 2.0, -500.0, 1800);
     return fails ? 1 : 0;
 }

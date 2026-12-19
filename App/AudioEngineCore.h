@@ -30,6 +30,7 @@ void      dv_engine_destroy(DVEngine* eng);
 /* Connect (or reconnect) read-only to the HAL driver's POSIX shared memory */
 bool      dv_engine_open_shm(DVEngine* eng);
 bool      dv_engine_is_shm_connected(DVEngine* eng);
+uint64_t  dv_engine_shm_session_id(DVEngine* eng);
 
 /* Start / stop forwarding audio from SHM to the specified CoreAudio output device */
 bool      dv_engine_start(DVEngine* eng, AudioDeviceID targetDeviceID);

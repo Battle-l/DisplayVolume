@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${1:-v1.0.0}"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+PLIST_VER="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$ROOT_DIR/App/Info.plist" 2>/dev/null || echo "1.0.1")"
+VERSION="${1:-v${PLIST_VER}}"
 STAGE_ROOT="/tmp/displayvolume-release-$$"
 STAGE_DIR="$STAGE_ROOT/DisplayVolume-${VERSION}"
 OUT_ZIP="/tmp/DisplayVolume-${VERSION}-macos-universal.zip"
@@ -125,6 +126,9 @@ cp "$ROOT_DIR/scripts/uninstall.sh" "$STAGE_DIR/uninstall.sh"
 chmod +x "$STAGE_DIR/uninstall.sh"
 
 cp "$ROOT_DIR/README.md" "$STAGE_DIR/README.md"
+cp "$ROOT_DIR/README.zh-CN.md" "$STAGE_DIR/README.zh-CN.md"
+mkdir -p "$STAGE_DIR/App/Resources"
+cp "$ROOT_DIR/App/Resources/AppIconPreview.png" "$STAGE_DIR/App/Resources/AppIconPreview.png"
 
 echo "==> Verifying universal binaries & signatures..."
 lipo -info "$STAGE_DIR/DisplayVolume.driver/Contents/MacOS/DisplayVolume"
