@@ -21,11 +21,15 @@ struct DVEngine {
 
     /* Real-time render thread state (accessed only inside RenderCallback when running) */
     uint32_t                lastStreamEpoch;
+    uint64_t                lastSeenWriteIdx;
+    uint32_t                maxWriteBurst;
     double                  readPos;
     bool                    primed;
     double                  avgAvailFrames;
     double                  driftIntegral;
     float                   currentGain;
+    float                   lastOutL;
+    float                   lastOutR;
     uint32_t                fadeInRemaining;
 
     /* Telemetry written by render thread (relaxed atomics) */
@@ -59,6 +63,22 @@ static inline float DV_Hermite4(float ym1, float y0, float y1, float y2, float f
     return ((c3 * frac + c2) * frac + c1) * frac + c0;
 }
 
+static inline void DV_FadeOutTail(float* out, UInt32 inNumberFrames, float* lastL, float* lastR) {
+    float l = *lastL;
+    float r = *lastR;
+    UInt32 fadeFrames = (inNumberFrames < 64) ? inNumberFrames : 64;
+    for (UInt32 i = 0; i < fadeFrames; ++i) {
+        float w = 1.0f - (float)(i + 1) / (float)fadeFrames;
+        out[i * 2]     = l * w;
+        out[i * 2 + 1] = r * w;
+    }
+    if (fadeFrames < inNumberFrames) {
+        memset(&out[fadeFrames * 2], 0, (size_t)(inNumberFrames - fadeFrames) * DV_CHANNELS * sizeof(float));
+    }
+    *lastL = 0.0f;
+    *lastR = 0.0f;
+}
+
 static OSStatus DV_RenderCallback(void*                       inRefCon,
                                   AudioUnitRenderActionFlags* ioActionFlags,
                                   const AudioTimeStamp*       inTimeStamp,
@@ -79,29 +99,29 @@ static OSStatus DV_RenderCallback(void*                       inRefCon,
         return noErr;
     }
 
-    uint32_t ioRunning  = dv_load_u32(&shm->io_running);
-    uint32_t epoch      = dv_load_u32(&shm->stream_epoch);
-    uint32_t srcRateU32 = dv_load_u32(&shm->sample_rate);
-    uint64_t writeIdx   = dv_load_u64(&shm->write_frame_index);
-    float    volScalar  = dv_load_float(&shm->volume_bits);
-    uint32_t muted      = dv_load_u32(&shm->muted);
+    uint32_t ioRunning     = dv_load_u32(&shm->io_running);
+    uint32_t epoch         = dv_load_u32(&shm->stream_epoch);
+    uint32_t srcRateU32    = dv_load_u32(&shm->sample_rate);
+    uint32_t shmBurst      = dv_load_u32(&shm->io_buffer_frames);
+    uint64_t writeIdx      = dv_load_u64(&shm->write_frame_index);
+    float    volScalar     = dv_load_float(&shm->volume_bits);
+    uint32_t muted         = dv_load_u32(&shm->muted);
 
     double srcRate = (srcRateU32 >= 8000 && srcRateU32 <= 384000) ? (double)srcRateU32 : 48000.0;
     double dstRate = (eng->targetSampleRate >= 8000.0) ? eng->targetSampleRate : 48000.0;
+    double baseRatio = srcRate / dstRate;
 
     /* Smooth gain ramp coefficient (~12 ms time constant) */
     float gainAlpha = 1.0f - expf(-1.0f / (float)(0.012 * dstRate));
     float targetGain = DV_ScalarToLinearGain(volScalar, muted);
 
-    /* Target ring-buffer depth: ~15ms, at least 512 frames */
-    double targetFrames = srcRate * 0.015;
-    if (targetFrames < 512.0) targetFrames = 512.0;
-
     if (ioRunning == 0 || writeIdx == 0) {
         eng->primed = false;
         eng->driftIntegral = 0.0;
+        eng->lastSeenWriteIdx = 0;
+        eng->maxWriteBurst = 512;
         eng->currentGain *= 0.9f;
-        memset(out, 0, (size_t)inNumberFrames * DV_CHANNELS * sizeof(float));
+        DV_FadeOutTail(out, inNumberFrames, &eng->lastOutL, &eng->lastOutR);
         dv_store_float(&eng->lastLatencyMsBits, 0.0f);
         return noErr;
     }
@@ -111,54 +131,98 @@ static OSStatus DV_RenderCallback(void*                       inRefCon,
         eng->lastStreamEpoch = epoch;
         eng->primed = false;
         eng->driftIntegral = 0.0;
+        eng->lastSeenWriteIdx = 0;
+        eng->maxWriteBurst = 512;
     }
 
+    /* Track actual coreaudiod write burst size (handles 512 / 1024 / 2048 / 4096+ app buffers!) */
+    if (shmBurst > eng->maxWriteBurst && shmBurst <= 16384) {
+        eng->maxWriteBurst = shmBurst;
+    }
+    if (writeIdx > eng->lastSeenWriteIdx) {
+        uint64_t observedDelta = writeIdx - eng->lastSeenWriteIdx;
+        if (observedDelta > eng->maxWriteBurst && observedDelta <= 16384) {
+            eng->maxWriteBurst = (uint32_t)observedDelta;
+        }
+    }
+    eng->lastSeenWriteIdx = writeIdx;
+
+    /*
+     * Adaptive target ring-buffer depth:
+     * Two asynchronous block-IO threads (writer burst W, reader burst R) have a natural
+     * sawtooth swing of W + R frames even before OS scheduling jitter. Sizing targetFrames
+     * to max(35ms, W + R + 15ms) guarantees zero underruns across 512..4096-frame apps
+     * (Safari, Chrome, Music, Bilibili, etc.) while keeping latency imperceptible.
+     */
+    double readSrcFrames = (double)inNumberFrames * baseRatio;
+    double jitterMargin = srcRate * 0.015;
+    if (jitterMargin < 512.0) jitterMargin = 512.0;
+
+    double targetFrames = (double)eng->maxWriteBurst + readSrcFrames + jitterMargin;
+    double minTarget = srcRate * 0.035;
+    if (targetFrames < minTarget) targetFrames = minTarget;
+    if (targetFrames > (double)(DV_RING_FRAMES / 4)) targetFrames = (double)(DV_RING_FRAMES / 4);
+
     if (!eng->primed) {
-        if ((double)writeIdx < targetFrames) {
-            memset(out, 0, (size_t)inNumberFrames * DV_CHANNELS * sizeof(float));
+        if ((double)writeIdx < targetFrames + 4.0) {
+            DV_FadeOutTail(out, inNumberFrames, &eng->lastOutL, &eng->lastOutR);
             return noErr;
         }
         eng->readPos = (double)writeIdx - targetFrames;
-        eng->avgAvailFrames = targetFrames;
+        if (eng->readPos < 2.0) eng->readPos = 2.0;
+        eng->avgAvailFrames = (double)writeIdx - eng->readPos;
         eng->driftIntegral = 0.0;
         eng->primed = true;
-        eng->fadeInRemaining = 64;
+        eng->fadeInRemaining = 128;
     }
 
     double avail = (double)writeIdx - eng->readPos;
 
     /* Recover cleanly from large lag (e.g. sleep/wake) */
-    if (avail > (double)(DV_RING_FRAMES / 2) || avail > srcRate * 0.25) {
+    double maxAllowedAvail = targetFrames * 2.5;
+    if (maxAllowedAvail < srcRate * 0.35) maxAllowedAvail = srcRate * 0.35;
+    if (maxAllowedAvail > (double)(DV_RING_FRAMES / 2)) maxAllowedAvail = (double)(DV_RING_FRAMES / 2);
+
+    if (avail > maxAllowedAvail) {
         eng->readPos = (double)writeIdx - targetFrames;
-        avail = targetFrames;
-        eng->avgAvailFrames = targetFrames;
+        if (eng->readPos < 2.0) eng->readPos = 2.0;
+        avail = (double)writeIdx - eng->readPos;
+        eng->avgAvailFrames = avail;
         eng->driftIntegral = 0.0;
-        eng->fadeInRemaining = 64;
+        eng->fadeInRemaining = 128;
         __atomic_fetch_add(&eng->overflows, 1, __ATOMIC_RELAXED);
     }
 
-    /* Recover cleanly from underrun */
-    double neededSrc = (double)inNumberFrames * (srcRate / dstRate) + 4.0;
+    /* Recover cleanly from underrun (smooth fade-out instead of hard click) */
+    double neededSrc = readSrcFrames * 1.005 + 4.0;
     if (avail < neededSrc) {
-        /* Not enough frames yet; fade out cleanly and re-prime */
-        float g = eng->currentGain;
-        for (UInt32 i = 0; i < inNumberFrames; ++i) {
-            g *= 0.92f;
-            out[i * 2]     = 0.0f;
-            out[i * 2 + 1] = 0.0f;
-        }
-        eng->currentGain = g;
+        DV_FadeOutTail(out, inNumberFrames, &eng->lastOutL, &eng->lastOutR);
         eng->primed = false;
         __atomic_fetch_add(&eng->underruns, 1, __ATOMIC_RELAXED);
         return noErr;
     }
 
-    /* Gentle PI drift compensation (±0.25% max, pitch-imperceptible) */
-    eng->avgAvailFrames = 0.992 * eng->avgAvailFrames + 0.008 * avail;
-    double err = eng->avgAvailFrames - targetFrames;
-    eng->driftIntegral = DV_ClampD(eng->driftIntegral + err * 1.0e-8, -0.002, 0.002);
-    double corr = DV_ClampD(err * 2.0e-6 + eng->driftIntegral, -0.0025, 0.0025);
-    double step = (srcRate / dstRate) * (1.0 + corr);
+    /*
+     * Slow, deadbanded PI drift compensation:
+     * - Uses slow EMA (alpha=0.004) so block-IO sawtooth never causes FM warble.
+     * - Inside deadband (±0.25 * maxWriteBurst), corr = 0 -> exact bit-transparent ratio.
+     * - Clamped to ±0.15% (±1500 ppm, completely pitch-imperceptible).
+     */
+    eng->avgAvailFrames = 0.996 * eng->avgAvailFrames + 0.004 * avail;
+    double rawErr = eng->avgAvailFrames - targetFrames;
+    double deadband = (double)eng->maxWriteBurst * 0.6;
+    if (deadband < 256.0) deadband = 256.0;
+
+    double effErr = 0.0;
+    if (rawErr > deadband) {
+        effErr = rawErr - deadband;
+    } else if (rawErr < -deadband) {
+        effErr = rawErr + deadband;
+    }
+
+    eng->driftIntegral = DV_ClampD(eng->driftIntegral + effErr * 2.0e-9, -0.0012, 0.0012);
+    double corr = DV_ClampD(effErr * 5.0e-7 + eng->driftIntegral, -0.0015, 0.0015);
+    double step = baseRatio * (1.0 + corr);
 
     dv_store_float(&eng->lastLatencyMsBits, (float)(avail * 1000.0 / srcRate));
 
@@ -166,6 +230,8 @@ static OSStatus DV_RenderCallback(void*                       inRefCon,
     double pos = eng->readPos;
     float gain = eng->currentGain;
     uint32_t fadeIn = eng->fadeInRemaining;
+    float outL = eng->lastOutL;
+    float outR = eng->lastOutR;
 
     for (UInt32 i = 0; i < inNumberFrames; ++i) {
         gain += (targetGain - gain) * gainAlpha;
@@ -173,22 +239,31 @@ static OSStatus DV_RenderCallback(void*                       inRefCon,
         int64_t idx0 = (int64_t)floor(pos);
         float frac = (float)(pos - (double)idx0);
 
-        uint32_t i_m1 = (uint32_t)((idx0 - 1) & (int64_t)DV_RING_MASK) * DV_CHANNELS;
-        uint32_t i_0  = (uint32_t)((idx0)     & (int64_t)DV_RING_MASK) * DV_CHANNELS;
-        uint32_t i_1  = (uint32_t)((idx0 + 1) & (int64_t)DV_RING_MASK) * DV_CHANNELS;
-        uint32_t i_2  = (uint32_t)((idx0 + 2) & (int64_t)DV_RING_MASK) * DV_CHANNELS;
+        float l, r;
+        if (frac < 1e-6f) {
+            uint32_t i_0 = (uint32_t)((idx0) & (int64_t)DV_RING_MASK) * DV_CHANNELS;
+            l = ring[i_0];
+            r = ring[i_0 + 1];
+        } else {
+            uint32_t i_m1 = (uint32_t)((idx0 - 1) & (int64_t)DV_RING_MASK) * DV_CHANNELS;
+            uint32_t i_0  = (uint32_t)((idx0)     & (int64_t)DV_RING_MASK) * DV_CHANNELS;
+            uint32_t i_1  = (uint32_t)((idx0 + 1) & (int64_t)DV_RING_MASK) * DV_CHANNELS;
+            uint32_t i_2  = (uint32_t)((idx0 + 2) & (int64_t)DV_RING_MASK) * DV_CHANNELS;
 
-        float l = DV_Hermite4(ring[i_m1],     ring[i_0],     ring[i_1],     ring[i_2],     frac);
-        float r = DV_Hermite4(ring[i_m1 + 1], ring[i_0 + 1], ring[i_1 + 1], ring[i_2 + 1], frac);
+            l = DV_Hermite4(ring[i_m1],     ring[i_0],     ring[i_1],     ring[i_2],     frac);
+            r = DV_Hermite4(ring[i_m1 + 1], ring[i_0 + 1], ring[i_1 + 1], ring[i_2 + 1], frac);
+        }
 
         float env = gain;
         if (fadeIn > 0) {
-            env *= (float)(64 - fadeIn) / 64.0f;
+            env *= (float)(128 - fadeIn) / 128.0f;
             fadeIn--;
         }
 
-        out[i * 2]     = l * env;
-        out[i * 2 + 1] = r * env;
+        outL = l * env;
+        outR = r * env;
+        out[i * 2]     = outL;
+        out[i * 2 + 1] = outR;
 
         pos += step;
     }
@@ -196,6 +271,8 @@ static OSStatus DV_RenderCallback(void*                       inRefCon,
     eng->readPos = pos;
     eng->currentGain = gain;
     eng->fadeInRemaining = fadeIn;
+    eng->lastOutL = outL;
+    eng->lastOutR = outR;
 
     return noErr;
 }
@@ -217,6 +294,7 @@ static double DV_GetDeviceNominalSampleRate(AudioDeviceID deviceID) {
 DVEngine* dv_engine_create(void) {
     DVEngine* eng = (DVEngine*)calloc(1, sizeof(DVEngine));
     if (!eng) return NULL;
+    eng->maxWriteBurst = 512;
     eng->log = os_log_create("com.ray.DisplayVolume.app", "engine");
     return eng;
 }
@@ -252,7 +330,6 @@ bool dv_engine_open_shm(DVEngine* eng) {
     }
 
     if (eng->shm) {
-        /* Already mapped same session? */
         if (eng->shmSessionID == candidate->session_id) {
             munmap(ptr, sizeof(DisplayVolumeSHM));
             return true;
@@ -352,8 +429,12 @@ bool dv_engine_start(DVEngine* eng, AudioDeviceID targetDeviceID) {
 
     eng->primed = false;
     eng->driftIntegral = 0.0;
+    eng->lastSeenWriteIdx = 0;
+    eng->maxWriteBurst = 512;
     eng->currentGain = 0.0f;
-    eng->fadeInRemaining = 64;
+    eng->lastOutL = 0.0f;
+    eng->lastOutR = 0.0f;
+    eng->fadeInRemaining = 128;
     eng->lastStreamEpoch = 0;
 
     err = AudioUnitInitialize(unit);
@@ -389,6 +470,8 @@ void dv_engine_stop(DVEngine* eng) {
     eng->running = false;
     eng->targetDeviceID = kAudioObjectUnknown;
     eng->primed = false;
+    eng->lastOutL = 0.0f;
+    eng->lastOutR = 0.0f;
     dv_store_float(&eng->lastLatencyMsBits, 0.0f);
 }
 

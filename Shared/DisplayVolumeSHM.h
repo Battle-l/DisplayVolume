@@ -52,7 +52,9 @@ typedef struct DisplayVolumeSHM {
     uint32_t volume_bits;       /* IEEE-754 float scalar [0.0, 1.0] stored as uint32_t */
     uint32_t muted;             /* 1 if muted, 0 otherwise */
 
-    uint32_t _reserved[10];
+    /* Latest coreaudiod WriteMix IO burst size in frames (e.g. 512, 1024, 2048, 4096) */
+    uint32_t io_buffer_frames;
+    uint32_t _reserved[9];
 
     /* Interleaved Float32 stereo PCM ring buffer: DV_RING_FRAMES * DV_CHANNELS floats */
     float samples[DV_RING_FRAMES * DV_CHANNELS];

@@ -1259,6 +1259,7 @@ static OSStatus DV_StartIO(AudioServerPlugInDriverRef inDriver, AudioObjectID in
             uint32_t epoch = dv_load_u32(&gSHM->stream_epoch) + 1;
             dv_store_u64(&gSHM->write_frame_index, 0);
             dv_store_u64(&gSHM->write_host_time, gAnchorHostTime);
+            dv_store_u32(&gSHM->io_buffer_frames, 0);
             dv_store_u32(&gSHM->stream_epoch, epoch);
             dv_store_u32(&gSHM->io_running, 1);
         }
@@ -1351,6 +1352,7 @@ static OSStatus DV_DoIOOperation(AudioServerPlugInDriverRef inDriver, AudioObjec
     if (inIOCycleInfo) {
         dv_store_u64(&gSHM->write_host_time, inIOCycleInfo->mOutputTime.mHostTime);
     }
+    dv_store_u32(&gSHM->io_buffer_frames, frames);
     /* Publish write_frame_index with release fence so all sample writes are visible first */
     dv_store_u64(&gSHM->write_frame_index, writeIdx);
 
