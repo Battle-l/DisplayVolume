@@ -37,10 +37,10 @@
 
 ## 直接安装（推荐）
 
-前往 [Releases](https://github.com/Battle-l/DisplayVolume/releases/latest) 下载 `DisplayVolume-v1.0.1-macos-universal.zip`（同时原生支持 Apple Silicon 与 Intel Mac，macOS 13+），解压后在终端运行：
+前往 [Releases](https://github.com/Battle-l/DisplayVolume/releases/latest) 下载 `DisplayVolume-v1.0.2-macos-universal.zip`（同时原生支持 Apple Silicon 与 Intel Mac，macOS 13+），解压后在终端运行：
 
 ```bash
-cd DisplayVolume-v1.0.1
+cd DisplayVolume-v1.0.2
 ./install.sh
 ```
 

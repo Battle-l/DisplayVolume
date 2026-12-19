@@ -37,10 +37,10 @@ When outputting audio to an external monitor over HDMI, DisplayPort, or USB-C on
 
 ## Quick Install (Recommended)
 
-Download `DisplayVolume-v1.0.1-macos-universal.zip` (Apple Silicon & Intel, macOS 13+) from [Releases](https://github.com/Battle-l/DisplayVolume/releases/latest), unzip it, and run:
+Download `DisplayVolume-v1.0.2-macos-universal.zip` (Apple Silicon & Intel, macOS 13+) from [Releases](https://github.com/Battle-l/DisplayVolume/releases/latest), unzip it, and run:
 
 ```bash
-cd DisplayVolume-v1.0.1
+cd DisplayVolume-v1.0.2
 ./install.sh
 ```
 
