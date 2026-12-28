@@ -1251,8 +1251,10 @@ static OSStatus DV_StartIO(AudioServerPlugInDriverRef inDriver, AudioObjectID in
     (void)inClientID;
     if (inDriver != gDriverRef || inDeviceObjectID != kObjectID_Device) return kAudioHardwareBadObjectError;
 
+    Boolean didStart = false;
     pthread_mutex_lock(&gStateMutex);
     if (gIOClientCount == 0) {
+        didStart = true;
         gAnchorHostTime = mach_absolute_time();
         gWriteFrameIndex = 0;
         if (gSHM) {
@@ -1267,6 +1269,15 @@ static OSStatus DV_StartIO(AudioServerPlugInDriverRef inDriver, AudioObjectID in
     gIOClientCount++;
     pthread_mutex_unlock(&gStateMutex);
 
+    if (didStart && gPlugInHost) {
+        AudioObjectPropertyAddress changed = {
+            kAudioDevicePropertyDeviceIsRunning,
+            kAudioObjectPropertyScopeGlobal,
+            kAudioObjectPropertyElementMain
+        };
+        gPlugInHost->PropertiesChanged(gPlugInHost, kObjectID_Device, 1, &changed);
+    }
+
     return kAudioHardwareNoError;
 }
 
@@ -1274,14 +1285,27 @@ static OSStatus DV_StopIO(AudioServerPlugInDriverRef inDriver, AudioObjectID inD
     (void)inClientID;
     if (inDriver != gDriverRef || inDeviceObjectID != kObjectID_Device) return kAudioHardwareBadObjectError;
 
+    Boolean didStop = false;
     pthread_mutex_lock(&gStateMutex);
     if (gIOClientCount > 0) {
         gIOClientCount--;
-    }
-    if (gIOClientCount == 0 && gSHM) {
-        dv_store_u32(&gSHM->io_running, 0);
+        if (gIOClientCount == 0) {
+            didStop = true;
+            if (gSHM) {
+                dv_store_u32(&gSHM->io_running, 0);
+            }
+        }
     }
     pthread_mutex_unlock(&gStateMutex);
+
+    if (didStop && gPlugInHost) {
+        AudioObjectPropertyAddress changed = {
+            kAudioDevicePropertyDeviceIsRunning,
+            kAudioObjectPropertyScopeGlobal,
+            kAudioObjectPropertyElementMain
+        };
+        gPlugInHost->PropertiesChanged(gPlugInHost, kObjectID_Device, 1, &changed);
+    }
 
     return kAudioHardwareNoError;
 }

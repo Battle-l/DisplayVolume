@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 import CoreAudio
 import AudioToolbox
 import os.log
@@ -44,12 +45,119 @@ struct AudioDeviceInfo: Equatable {
     }
 }
 
+protocol AudioHALBackend: AnyObject {
+    func enumerateOutputDevices() -> [AudioDeviceInfo]
+    func translateUIDToDevice(_ uid: String) -> AudioDeviceID
+    func getDefaultOutputDevice() -> AudioDeviceID
+    func getDefaultSystemOutputDevice() -> AudioDeviceID
+    @discardableResult func setDefaultOutputDevice(_ id: AudioDeviceID) -> Bool
+    @discardableResult func setDefaultSystemOutputDevice(_ id: AudioDeviceID) -> Bool
+    func isDeviceRunningSomewhere(_ deviceID: AudioDeviceID) -> Bool
+    func getNominalSampleRate(_ deviceID: AudioDeviceID) -> Double
+    @discardableResult func setNominalSampleRate(_ deviceID: AudioDeviceID, rate: Double) -> Bool
+    func getDeviceVolume(_ deviceID: AudioDeviceID) -> Float?
+    func setDeviceVolume(_ deviceID: AudioDeviceID, scalar: Float)
+    func getDeviceMuted(_ deviceID: AudioDeviceID) -> Bool?
+    func setDeviceMuted(_ deviceID: AudioDeviceID, muted: Bool)
+    func setVirtualDeviceName(_ deviceID: AudioDeviceID, name: String)
+    func setVirtualDeviceHidden(_ deviceID: AudioDeviceID, hidden: Bool)
+}
+
+protocol AudioForwardingEngine: AnyObject {
+    @discardableResult func openSHM() -> Bool
+    func shmSessionID() -> UInt64
+    @discardableResult func start(targetDeviceID: AudioDeviceID) -> Bool
+    func stop()
+    func isRunning() -> Bool
+    func targetDevice() -> AudioDeviceID
+    func getStats() -> DVEngineStats
+}
+
+final class CoreAudioHALBackend: AudioHALBackend {
+    func enumerateOutputDevices() -> [AudioDeviceInfo] { CoreAudioHelper.enumerateOutputDevices() }
+    func translateUIDToDevice(_ uid: String) -> AudioDeviceID { CoreAudioHelper.translateUIDToDevice(uid) }
+    func getDefaultOutputDevice() -> AudioDeviceID { CoreAudioHelper.getDefaultOutputDevice() }
+    func getDefaultSystemOutputDevice() -> AudioDeviceID { CoreAudioHelper.getDefaultSystemOutputDevice() }
+    @discardableResult func setDefaultOutputDevice(_ id: AudioDeviceID) -> Bool { CoreAudioHelper.setDefaultOutputDevice(id) }
+    @discardableResult func setDefaultSystemOutputDevice(_ id: AudioDeviceID) -> Bool { CoreAudioHelper.setDefaultSystemOutputDevice(id) }
+    func isDeviceRunningSomewhere(_ deviceID: AudioDeviceID) -> Bool { CoreAudioHelper.isDeviceRunningSomewhere(deviceID) }
+    func getNominalSampleRate(_ deviceID: AudioDeviceID) -> Double { CoreAudioHelper.getNominalSampleRate(deviceID) }
+    @discardableResult func setNominalSampleRate(_ deviceID: AudioDeviceID, rate: Double) -> Bool { CoreAudioHelper.setNominalSampleRate(deviceID, rate: rate) }
+    func getDeviceVolume(_ deviceID: AudioDeviceID) -> Float? { CoreAudioHelper.getDeviceVolume(deviceID) }
+    func setDeviceVolume(_ deviceID: AudioDeviceID, scalar: Float) { CoreAudioHelper.setDeviceVolume(deviceID, scalar: scalar) }
+    func getDeviceMuted(_ deviceID: AudioDeviceID) -> Bool? { CoreAudioHelper.getDeviceMuted(deviceID) }
+    func setDeviceMuted(_ deviceID: AudioDeviceID, muted: Bool) { CoreAudioHelper.setDeviceMuted(deviceID, muted: muted) }
+    func setVirtualDeviceName(_ deviceID: AudioDeviceID, name: String) { CoreAudioHelper.setVirtualDeviceName(deviceID, name: name) }
+    func setVirtualDeviceHidden(_ deviceID: AudioDeviceID, hidden: Bool) { CoreAudioHelper.setVirtualDeviceHidden(deviceID, hidden: hidden) }
+}
+
+final class NativeAudioForwardingEngine: AudioForwardingEngine {
+    private var engine: OpaquePointer?
+
+    init() {
+        engine = dv_engine_create()
+    }
+
+    deinit {
+        if let eng = engine {
+            dv_engine_destroy(eng)
+            engine = nil
+        }
+    }
+
+    @discardableResult func openSHM() -> Bool {
+        guard let eng = engine else { return false }
+        return dv_engine_open_shm(eng)
+    }
+
+    func shmSessionID() -> UInt64 {
+        guard let eng = engine else { return 0 }
+        return dv_engine_shm_session_id(eng)
+    }
+
+    @discardableResult func start(targetDeviceID: AudioDeviceID) -> Bool {
+        guard let eng = engine else { return false }
+        return dv_engine_start(eng, targetDeviceID)
+    }
+
+    func stop() {
+        if let eng = engine {
+            dv_engine_stop(eng)
+        }
+    }
+
+    func isRunning() -> Bool {
+        guard let eng = engine else { return false }
+        return dv_engine_is_running(eng)
+    }
+
+    func targetDevice() -> AudioDeviceID {
+        guard let eng = engine else { return kAudioObjectUnknown }
+        return dv_engine_target_device(eng)
+    }
+
+    func getStats() -> DVEngineStats {
+        var s = DVEngineStats()
+        if let eng = engine {
+            dv_engine_get_stats(eng, &s)
+        }
+        return s
+    }
+}
+
 final class AudioProxyController {
     static let virtualDeviceUID = DV_DEVICE_UID
     static let defaultDeviceName = DV_DEFAULT_DEVICE_NAME
 
     private let logger = Logger(subsystem: "com.ray.DisplayVolume.app", category: "controller")
-    private var engine: OpaquePointer?
+    private let hal: AudioHALBackend
+    private let engine: AudioForwardingEngine
+    private let registerSystemHooks: Bool
+
+    var switchSettleDelay: TimeInterval = 0.35
+    var idleStopDelay: TimeInterval = 2.0
+    var disconnectFallbackDelay: TimeInterval = 1.0
+    var startRetryDelays: [TimeInterval] = [0.35, 0.7, 1.5, 3.0]
 
     private(set) var outputDevices: [AudioDeviceInfo] = []
     private(set) var virtualDeviceID: AudioDeviceID = kAudioObjectUnknown
@@ -58,10 +166,16 @@ final class AudioProxyController {
     private(set) var activeTargetName: String?
     private var lastNativeDeviceUID: String?
     private var pausedTargetUID: String?
+    private var autoFallbackTargetUID: String?
+    private var autoFallbackDeviceUID: String?
     private var lastKnownSHMSessionID: UInt64 = 0
     private var needsVirtualStateResync = false
 
     private var idleStopWorkItem: DispatchWorkItem?
+    private var disconnectFallbackWorkItem: DispatchWorkItem?
+    private var startRetryWorkItem: DispatchWorkItem?
+    private var startRetryAttempt = 0
+    private var wakeRecheckWorkItems: [DispatchWorkItem] = []
     private var isSwitchingDefault = false
     private var listeningVirtualDeviceID: AudioDeviceID = kAudioObjectUnknown
     private var virtualIOListenerBlock: AudioObjectPropertyListenerBlock?
@@ -71,10 +185,11 @@ final class AudioProxyController {
     private var targetRateListenerBlock: AudioObjectPropertyListenerBlock?
     private var systemDevicesListenerBlock: AudioObjectPropertyListenerBlock?
     private var systemDefaultListenerBlock: AudioObjectPropertyListenerBlock?
+    private var workspaceObservers: [NSObjectProtocol] = []
 
     var onStateChanged: (() -> Void)?
 
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
     private let keyAutoTakeover = "autoTakeoverExternalDisplay"
     private let keyHideWhenNoDisplay = "hideVirtualWhenNoDisplay"
     private let keySavedVolumePrefix = "savedVolume_"
@@ -110,27 +225,27 @@ final class AudioProxyController {
     }
 
     var stats: DVEngineStats {
-        var s = DVEngineStats()
-        if let eng = engine {
-            dv_engine_get_stats(eng, &s)
-        }
-        return s
+        engine.getStats()
     }
 
-    init() {
-        engine = dv_engine_create()
+    init(hal: AudioHALBackend = CoreAudioHALBackend(),
+         engine: AudioForwardingEngine = NativeAudioForwardingEngine(),
+         defaults: UserDefaults = .standard,
+         registerSystemHooks: Bool = true) {
+        self.hal = hal
+        self.engine = engine
+        self.defaults = defaults
+        self.registerSystemHooks = registerSystemHooks
     }
 
     deinit {
         shutdownAndRestore()
-        if let eng = engine {
-            dv_engine_destroy(eng)
-            engine = nil
-        }
     }
 
     func start() {
-        installSystemListeners()
+        if registerSystemHooks {
+            installSystemListeners()
+        }
         refreshDevices()
         evaluateRouting(allowAutoTakeover: autoTakeoverEnabled)
         notifyChanged()
@@ -140,14 +255,15 @@ final class AudioProxyController {
     func shutdownAndRestore() {
         idleStopWorkItem?.cancel()
         idleStopWorkItem = nil
+        cancelDisconnectFallback()
+        cancelStartRetry()
+        cancelWakeRechecks()
 
-        if let eng = engine {
-            dv_engine_stop(eng)
-        }
+        engine.stop()
 
         // If system default is currently our virtual proxy, switch back to real hardware so user never loses audio
-        let currentDefault = CoreAudioHelper.getDefaultOutputDevice()
-        let currentSysDefault = CoreAudioHelper.getDefaultSystemOutputDevice()
+        let currentDefault = hal.getDefaultOutputDevice()
+        let currentSysDefault = hal.getDefaultSystemOutputDevice()
         if virtualDeviceID != kAudioObjectUnknown &&
            (currentDefault == virtualDeviceID || currentSysDefault == virtualDeviceID) {
             let restoreTarget: AudioDeviceInfo? = {
@@ -159,19 +275,61 @@ final class AudioProxyController {
             }()
             if let restoreDev = restoreTarget {
                 if currentDefault == virtualDeviceID {
-                    _ = CoreAudioHelper.setDefaultOutputDevice(restoreDev.id)
+                    _ = hal.setDefaultOutputDevice(restoreDev.id)
                 }
                 if currentSysDefault == virtualDeviceID {
-                    _ = CoreAudioHelper.setDefaultSystemOutputDevice(restoreDev.id)
+                    _ = hal.setDefaultSystemOutputDevice(restoreDev.id)
                 }
             }
-            CoreAudioHelper.setVirtualDeviceName(virtualDeviceID, name: Self.defaultDeviceName)
-            CoreAudioHelper.setVirtualDeviceHidden(virtualDeviceID, hidden: false)
+            hal.setVirtualDeviceName(virtualDeviceID, name: Self.defaultDeviceName)
+            hal.setVirtualDeviceHidden(virtualDeviceID, hidden: false)
         }
 
-        removeVirtualDeviceListeners()
-        removeTargetDeviceListeners()
-        removeSystemListeners()
+        if registerSystemHooks {
+            removeVirtualDeviceListeners()
+            removeTargetDeviceListeners()
+            removeSystemListeners()
+        }
+    }
+
+    // MARK: - Event Entry Points (used by CoreAudio listeners and tests)
+
+    func handleDevicesChanged() {
+        refreshDevices()
+        evaluateRouting(allowAutoTakeover: autoTakeoverEnabled)
+        notifyChanged()
+    }
+
+    func handleDefaultOutputChanged() {
+        if isSwitchingDefault { return }
+        refreshDevices()
+        evaluateRouting(allowAutoTakeover: autoTakeoverEnabled)
+        notifyChanged()
+    }
+
+    func handleVirtualIOChanged() {
+        refreshDevices()
+        if activeTargetUID == nil && defaultOutputID == virtualDeviceID {
+            evaluateRouting(allowAutoTakeover: autoTakeoverEnabled)
+        }
+        if let targetUID = activeTargetUID,
+           let target = outputDevices.first(where: { $0.uid == targetUID }),
+           defaultOutputID == virtualDeviceID {
+            syncForwardingRunningState(for: target)
+        }
+        notifyChanged()
+    }
+
+    func handleSystemOrScreenWake() {
+        cancelWakeRechecks()
+        handleDevicesChanged()
+        for delay in [0.8, 2.5] {
+            let item = DispatchWorkItem { [weak self] in
+                self?.handleDevicesChanged()
+            }
+            wakeRecheckWorkItems.append(item)
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+        }
     }
 
     // MARK: - User Actions
@@ -180,45 +338,50 @@ final class AudioProxyController {
         guard virtualDeviceID != kAudioObjectUnknown else { return }
         guard let target = outputDevices.first(where: { $0.uid == uid && !$0.isVirtualProxy }) else { return }
         pausedTargetUID = nil
+        autoFallbackTargetUID = nil
+        autoFallbackDeviceUID = nil
+        cancelDisconnectFallback()
         activateProxy(for: target)
     }
 
     func switchBackToDirectOutput() {
         idleStopWorkItem?.cancel()
         idleStopWorkItem = nil
-        if let eng = engine {
-            dv_engine_stop(eng)
-        }
+        cancelDisconnectFallback()
+        cancelStartRetry()
+        engine.stop()
 
         let targetToRestore = activeTargetUID.flatMap { uid in
             outputDevices.first(where: { $0.uid == uid })
         }
 
         pausedTargetUID = activeTargetUID
+        autoFallbackTargetUID = nil
+        autoFallbackDeviceUID = nil
         activeTargetUID = nil
         activeTargetName = nil
-        removeTargetDeviceListeners()
+        if registerSystemHooks { removeTargetDeviceListeners() }
 
         if virtualDeviceID != kAudioObjectUnknown {
-            CoreAudioHelper.setVirtualDeviceName(virtualDeviceID, name: Self.defaultDeviceName)
+            hal.setVirtualDeviceName(virtualDeviceID, name: Self.defaultDeviceName)
         }
 
         if let target = targetToRestore {
             isSwitchingDefault = true
             restoreDefaultAndSystemOutput(to: target.id)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-                self?.isSwitchingDefault = false
-                self?.refreshDevices()
-                self?.notifyChanged()
+            DispatchQueue.main.asyncAfter(deadline: .now() + switchSettleDelay) { [weak self] in
+                guard let self = self else { return }
+                self.isSwitchingDefault = false
+                self.refreshDevices()
+                self.evaluateRouting(allowAutoTakeover: self.autoTakeoverEnabled)
+                self.notifyChanged()
             }
         }
         notifyChanged()
     }
 
     func reconnectDriver() {
-        if let eng = engine {
-            _ = dv_engine_open_shm(eng)
-        }
+        _ = engine.openSHM()
         refreshDevices()
         evaluateRouting(allowAutoTakeover: autoTakeoverEnabled)
         notifyChanged()
@@ -227,12 +390,12 @@ final class AudioProxyController {
     // MARK: - Routing Logic
 
     private func refreshDevices() {
-        let all = CoreAudioHelper.enumerateOutputDevices()
+        let all = hal.enumerateOutputDevices()
         outputDevices = all
-        defaultOutputID = CoreAudioHelper.getDefaultOutputDevice()
+        defaultOutputID = hal.getDefaultOutputDevice()
 
         let foundVirtual = all.first(where: { $0.isVirtualProxy })?.id ??
-                           CoreAudioHelper.translateUIDToDevice(Self.virtualDeviceUID)
+                           hal.translateUIDToDevice(Self.virtualDeviceUID)
         virtualDeviceID = foundVirtual
 
         if let paused = pausedTargetUID,
@@ -242,23 +405,25 @@ final class AudioProxyController {
 
         if virtualDeviceID != kAudioObjectUnknown {
             var shmSessionChanged = false
-            if let eng = engine {
-                _ = dv_engine_open_shm(eng)
-                let sid = dv_engine_shm_session_id(eng)
-                if sid != 0 && sid != lastKnownSHMSessionID {
-                    if lastKnownSHMSessionID != 0 {
-                        shmSessionChanged = true
-                    }
-                    lastKnownSHMSessionID = sid
+            _ = engine.openSHM()
+            let sid = engine.shmSessionID()
+            if sid != 0 && sid != lastKnownSHMSessionID {
+                if lastKnownSHMSessionID != 0 {
+                    shmSessionChanged = true
                 }
+                lastKnownSHMSessionID = sid
             }
             if shmSessionChanged {
                 needsVirtualStateResync = true
-                removeVirtualDeviceListeners()
-                removeTargetDeviceListeners()
+                if registerSystemHooks {
+                    removeVirtualDeviceListeners()
+                    removeTargetDeviceListeners()
+                }
             }
-            attachVirtualDeviceListenersIfNeeded(virtualDeviceID)
-        } else {
+            if registerSystemHooks {
+                attachVirtualDeviceListenersIfNeeded(virtualDeviceID)
+            }
+        } else if registerSystemHooks {
             removeVirtualDeviceListeners()
         }
 
@@ -267,13 +432,13 @@ final class AudioProxyController {
 
     private func evaluateRouting(allowAutoTakeover: Bool) {
         guard virtualDeviceID != kAudioObjectUnknown else {
-            if let eng = engine { dv_engine_stop(eng) }
+            engine.stop()
             activeTargetUID = nil
             activeTargetName = nil
             return
         }
 
-        let currentDefault = CoreAudioHelper.getDefaultOutputDevice()
+        let currentDefault = hal.getDefaultOutputDevice()
         defaultOutputID = currentDefault
 
         // Case 1: System default is currently our virtual proxy device
@@ -281,46 +446,57 @@ final class AudioProxyController {
             // Verify our forwarding target still exists
             if let targetUID = activeTargetUID,
                let target = outputDevices.first(where: { $0.uid == targetUID }) {
+                cancelDisconnectFallback()
+                autoFallbackTargetUID = nil
+                autoFallbackDeviceUID = nil
                 activeTargetName = target.name
                 if needsVirtualStateResync {
                     needsVirtualStateResync = false
                     applyVirtualDeviceState(for: target)
                 }
-                attachTargetRateListener(target.id)
+                if registerSystemHooks { attachTargetRateListener(target.id) }
                 syncForwardingRunningState(for: target)
                 return
             }
 
             // Target was unplugged or not chosen yet -> try picking a connected external display
             if let ext = outputDevices.first(where: { $0.isExternalDisplay && $0.needsVolumeProxy && $0.uid != pausedTargetUID }) {
+                cancelDisconnectFallback()
+                autoFallbackTargetUID = nil
+                autoFallbackDeviceUID = nil
                 activateProxy(for: ext)
                 return
             }
 
-            // No external display left -> restore native output (e.g. MacBook Speakers)
-            logger.info("Target external display disconnected; restoring native output")
-            if let eng = engine { dv_engine_stop(eng) }
-            activeTargetUID = nil
-            activeTargetName = nil
-            removeTargetDeviceListeners()
-            CoreAudioHelper.setVirtualDeviceName(virtualDeviceID, name: Self.defaultDeviceName)
+            // No external display currently present:
+            // Stop audio immediately, then debounce fallback briefly so transient DisplayPort HPD blips
+            // during display wake/reconfigure don't drop the proxy unnecessarily.
+            engine.stop()
+            cancelStartRetry()
+            if registerSystemHooks { removeTargetDeviceListeners() }
 
-            if let fallback = pickFallbackNativeDevice() {
-                isSwitchingDefault = true
-                restoreDefaultAndSystemOutput(to: fallback.id)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-                    self?.isSwitchingDefault = false
-                    self?.refreshDevices()
-                    self?.notifyChanged()
+            if activeTargetUID != nil && disconnectFallbackDelay > 0 {
+                if disconnectFallbackWorkItem == nil {
+                    let lostUID = activeTargetUID
+                    let item = DispatchWorkItem { [weak self] in
+                        guard let self = self else { return }
+                        self.disconnectFallbackWorkItem = nil
+                        self.completeDisconnectFallback(lostTargetUID: lostUID)
+                    }
+                    disconnectFallbackWorkItem = item
+                    DispatchQueue.main.asyncAfter(deadline: .now() + disconnectFallbackDelay, execute: item)
                 }
+            } else {
+                completeDisconnectFallback(lostTargetUID: activeTargetUID)
             }
-            updateVirtualDeviceVisibility()
             return
         }
 
         // Case 2: System default is a real device
+        cancelDisconnectFallback()
         guard let currentDev = outputDevices.first(where: { $0.id == currentDefault }) else {
-            if let eng = engine { dv_engine_stop(eng) }
+            engine.stop()
+            cancelStartRetry()
             return
         }
 
@@ -328,8 +504,34 @@ final class AudioProxyController {
             pausedTargetUID = nil
         }
 
+        // If we previously fell back automatically because our external display went to sleep / disconnected,
+        // and the user is still on that automatic fallback device when the display returns, reclaim it!
+        if let pendingTargetUID = autoFallbackTargetUID {
+            if currentDev.uid == autoFallbackDeviceUID {
+                if allowAutoTakeover,
+                   pendingTargetUID != pausedTargetUID,
+                   let restoredTarget = outputDevices.first(where: { $0.uid == pendingTargetUID && !$0.isVirtualProxy }) {
+                    logger.info("External display returned after sleep/disconnect; restoring proxy: \(restoredTarget.name, privacy: .public)")
+                    autoFallbackTargetUID = nil
+                    autoFallbackDeviceUID = nil
+                    activateProxy(for: restoredTarget)
+                    return
+                }
+            } else if let fbUID = autoFallbackDeviceUID,
+                      !outputDevices.contains(where: { $0.uid == fbUID }),
+                      currentDev.transportType == kAudioDeviceTransportTypeBuiltIn {
+                autoFallbackDeviceUID = currentDev.uid
+            } else if !currentDev.isExternalDisplay {
+                // User explicitly switched to another device (e.g. AirPods) while monitor was away
+                autoFallbackTargetUID = nil
+                autoFallbackDeviceUID = nil
+            }
+        }
+
         if currentDev.isExternalDisplay && currentDev.needsVolumeProxy && allowAutoTakeover && currentDev.uid != pausedTargetUID {
             logger.info("Auto-taking over external display: \(currentDev.name, privacy: .public)")
+            autoFallbackTargetUID = nil
+            autoFallbackDeviceUID = nil
             activateProxy(for: currentDev)
             return
         }
@@ -340,39 +542,101 @@ final class AudioProxyController {
         }
         idleStopWorkItem?.cancel()
         idleStopWorkItem = nil
-        if let eng = engine {
-            dv_engine_stop(eng)
-        }
-        removeTargetDeviceListeners()
-        if activeTargetUID != nil {
+        cancelStartRetry()
+        engine.stop()
+        if registerSystemHooks { removeTargetDeviceListeners() }
+        if let prevTargetUID = activeTargetUID {
+            // If our proxied external display vanished and macOS itself fell back to built-in audio
+            // (e.g. during sleep/wake or before disconnectFallbackDelay elapsed), remember it so we
+            // automatically reclaim the display when it wakes back up.
+            if autoFallbackTargetUID == nil &&
+               currentDev.transportType == kAudioDeviceTransportTypeBuiltIn &&
+               !outputDevices.contains(where: { $0.uid == prevTargetUID }) {
+                autoFallbackTargetUID = prevTargetUID
+                autoFallbackDeviceUID = currentDev.uid
+            }
             activeTargetUID = nil
             activeTargetName = nil
-            CoreAudioHelper.setVirtualDeviceName(virtualDeviceID, name: Self.defaultDeviceName)
+            hal.setVirtualDeviceName(virtualDeviceID, name: Self.defaultDeviceName)
         }
+    }
+
+    private func completeDisconnectFallback(lostTargetUID: String?) {
+        refreshDevices()
+        guard virtualDeviceID != kAudioObjectUnknown else { return }
+        guard hal.getDefaultOutputDevice() == virtualDeviceID else { return }
+
+        // If the display returned during the debounce window, keep proxying it seamlessly
+        if let lostUID = lostTargetUID,
+           let returned = outputDevices.first(where: { $0.uid == lostUID }) {
+            activeTargetUID = returned.uid
+            activeTargetName = returned.name
+            if registerSystemHooks { attachTargetRateListener(returned.id) }
+            syncForwardingRunningState(for: returned)
+            notifyChanged()
+            return
+        }
+        if let ext = outputDevices.first(where: { $0.isExternalDisplay && $0.needsVolumeProxy && $0.uid != pausedTargetUID }) {
+            activateProxy(for: ext)
+            return
+        }
+
+        logger.info("Target external display disconnected; restoring native output")
+        engine.stop()
+        cancelStartRetry()
+        activeTargetUID = nil
+        activeTargetName = nil
+        if registerSystemHooks { removeTargetDeviceListeners() }
+        hal.setVirtualDeviceName(virtualDeviceID, name: Self.defaultDeviceName)
+
+        if let fallback = pickFallbackNativeDevice() {
+            if let lostUID = lostTargetUID {
+                autoFallbackTargetUID = lostUID
+                autoFallbackDeviceUID = fallback.uid
+            }
+            isSwitchingDefault = true
+            restoreDefaultAndSystemOutput(to: fallback.id)
+            defaultOutputID = fallback.id
+            DispatchQueue.main.asyncAfter(deadline: .now() + switchSettleDelay) { [weak self] in
+                guard let self = self else { return }
+                self.isSwitchingDefault = false
+                self.refreshDevices()
+                self.evaluateRouting(allowAutoTakeover: self.autoTakeoverEnabled)
+                self.notifyChanged()
+            }
+        }
+        updateVirtualDeviceVisibility()
+        notifyChanged()
     }
 
     private func activateProxy(for target: AudioDeviceInfo) {
         guard virtualDeviceID != kAudioObjectUnknown else { return }
 
+        cancelDisconnectFallback()
+        cancelStartRetry()
         activeTargetUID = target.uid
         activeTargetName = target.name
         needsVirtualStateResync = false
 
         applyVirtualDeviceState(for: target)
 
-        attachTargetRateListener(target.id)
+        if registerSystemHooks { attachTargetRateListener(target.id) }
 
         // Switch macOS default output device (and system alert device if it was on the monitor)
-        let currentSys = CoreAudioHelper.getDefaultSystemOutputDevice()
+        let currentSys = hal.getDefaultSystemOutputDevice()
         isSwitchingDefault = true
-        _ = CoreAudioHelper.setDefaultOutputDevice(virtualDeviceID)
+        _ = hal.setDefaultOutputDevice(virtualDeviceID)
         if currentSys == target.id {
-            _ = CoreAudioHelper.setDefaultSystemOutputDevice(virtualDeviceID)
+            _ = hal.setDefaultSystemOutputDevice(virtualDeviceID)
         }
         defaultOutputID = virtualDeviceID
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-            self?.isSwitchingDefault = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + switchSettleDelay) { [weak self] in
+            guard let self = self else { return }
+            self.isSwitchingDefault = false
+            self.refreshDevices()
+            self.evaluateRouting(allowAutoTakeover: self.autoTakeoverEnabled)
+            self.notifyChanged()
         }
 
         // Start forwarding immediately if audio is playing (or pre-warm briefly)
@@ -381,45 +645,87 @@ final class AudioProxyController {
     }
 
     private func syncForwardingRunningState(for target: AudioDeviceInfo, forceStartIfRunning: Bool = false) {
-        guard let eng = engine, virtualDeviceID != kAudioObjectUnknown else { return }
-        let virtualRunning = CoreAudioHelper.isDeviceRunningSomewhere(virtualDeviceID)
+        guard virtualDeviceID != kAudioObjectUnknown else { return }
+        let virtualRunning = hal.isDeviceRunningSomewhere(virtualDeviceID)
 
         if virtualRunning {
             idleStopWorkItem?.cancel()
             idleStopWorkItem = nil
-            if !dv_engine_is_running(eng) || dv_engine_target_device(eng) != target.id {
-                _ = dv_engine_start(eng, target.id)
+            if !engine.isRunning() || engine.targetDevice() != target.id {
+                if engine.start(targetDeviceID: target.id) {
+                    cancelStartRetry()
+                } else {
+                    scheduleStartRetry()
+                }
+            } else {
+                cancelStartRetry()
             }
         } else if forceStartIfRunning {
+            cancelStartRetry()
             // Keep engine stopped when truly idle (0% CPU); listener will start it instantly on IO
-            if dv_engine_is_running(eng) && dv_engine_target_device(eng) != target.id {
-                dv_engine_stop(eng)
+            if engine.isRunning() && engine.targetDevice() != target.id {
+                engine.stop()
             }
         } else {
+            cancelStartRetry()
             // Debounce stop by 2.0s so short system UI sounds don't thrash hardware open/close
-            if dv_engine_is_running(eng) && idleStopWorkItem == nil {
+            if engine.isRunning() && idleStopWorkItem == nil {
                 let item = DispatchWorkItem { [weak self] in
-                    guard let self = self, let eng = self.engine else { return }
+                    guard let self = self else { return }
                     self.idleStopWorkItem = nil
                     if self.virtualDeviceID != kAudioObjectUnknown &&
-                       !CoreAudioHelper.isDeviceRunningSomewhere(self.virtualDeviceID) {
-                        dv_engine_stop(eng)
+                       !self.hal.isDeviceRunningSomewhere(self.virtualDeviceID) {
+                        self.engine.stop()
                         self.notifyChanged()
                     }
                 }
                 idleStopWorkItem = item
-                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: item)
+                DispatchQueue.main.asyncAfter(deadline: .now() + idleStopDelay, execute: item)
             }
         }
+    }
+
+    private func scheduleStartRetry() {
+        guard startRetryWorkItem == nil else { return }
+        guard startRetryAttempt < startRetryDelays.count else { return }
+        let delay = startRetryDelays[startRetryAttempt]
+        startRetryAttempt += 1
+        let item = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.startRetryWorkItem = nil
+            self.refreshDevices()
+            self.evaluateRouting(allowAutoTakeover: self.autoTakeoverEnabled)
+            self.notifyChanged()
+        }
+        startRetryWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    private func cancelStartRetry() {
+        startRetryWorkItem?.cancel()
+        startRetryWorkItem = nil
+        startRetryAttempt = 0
+    }
+
+    private func cancelDisconnectFallback() {
+        disconnectFallbackWorkItem?.cancel()
+        disconnectFallbackWorkItem = nil
+    }
+
+    private func cancelWakeRechecks() {
+        for item in wakeRecheckWorkItems {
+            item.cancel()
+        }
+        wakeRecheckWorkItems.removeAll()
     }
 
     private func syncVirtualSampleRate(to targetRate: Double) {
         guard virtualDeviceID != kAudioObjectUnknown else { return }
         let supported: [Double] = [44100, 48000, 88200, 96000]
         if let match = supported.first(where: { abs($0 - targetRate) < 1.0 }) {
-            let current = CoreAudioHelper.getNominalSampleRate(virtualDeviceID)
+            let current = hal.getNominalSampleRate(virtualDeviceID)
             if abs(current - match) >= 1.0 {
-                _ = CoreAudioHelper.setNominalSampleRate(virtualDeviceID, rate: match)
+                _ = hal.setNominalSampleRate(virtualDeviceID, rate: match)
             }
         }
     }
@@ -429,7 +735,7 @@ final class AudioProxyController {
         let hasExternalDisplay = outputDevices.contains(where: { $0.isExternalDisplay })
         let currentlySelected = (defaultOutputID == virtualDeviceID)
         let shouldHide = hideWhenNoDisplay && !hasExternalDisplay && !currentlySelected
-        CoreAudioHelper.setVirtualDeviceHidden(virtualDeviceID, hidden: shouldHide)
+        hal.setVirtualDeviceHidden(virtualDeviceID, hidden: shouldHide)
     }
 
     private func pickFallbackNativeDevice() -> AudioDeviceInfo? {
@@ -445,21 +751,21 @@ final class AudioProxyController {
 
     private func applyVirtualDeviceState(for target: AudioDeviceInfo) {
         guard virtualDeviceID != kAudioObjectUnknown else { return }
-        CoreAudioHelper.setVirtualDeviceHidden(virtualDeviceID, hidden: false)
+        hal.setVirtualDeviceHidden(virtualDeviceID, hidden: false)
         let proxyDisplayName = "\(target.name) (系统音量)"
-        CoreAudioHelper.setVirtualDeviceName(virtualDeviceID, name: proxyDisplayName)
+        hal.setVirtualDeviceName(virtualDeviceID, name: proxyDisplayName)
         syncVirtualSampleRate(to: target.sampleRate)
         let savedVol = loadSavedVolume(for: target.uid)
-        CoreAudioHelper.setDeviceVolume(virtualDeviceID, scalar: savedVol)
+        hal.setDeviceVolume(virtualDeviceID, scalar: savedVol)
         let savedMute = loadSavedMute(for: target.uid)
-        CoreAudioHelper.setDeviceMuted(virtualDeviceID, muted: savedMute)
+        hal.setDeviceMuted(virtualDeviceID, muted: savedMute)
     }
 
     private func restoreDefaultAndSystemOutput(to targetID: AudioDeviceID) {
-        _ = CoreAudioHelper.setDefaultOutputDevice(targetID)
+        _ = hal.setDefaultOutputDevice(targetID)
         if virtualDeviceID != kAudioObjectUnknown &&
-           CoreAudioHelper.getDefaultSystemOutputDevice() == virtualDeviceID {
-            _ = CoreAudioHelper.setDefaultSystemOutputDevice(targetID)
+           hal.getDefaultSystemOutputDevice() == virtualDeviceID {
+            _ = hal.setDefaultSystemOutputDevice(targetID)
         }
     }
 
@@ -473,7 +779,7 @@ final class AudioProxyController {
 
     private func saveCurrentVolumeForActiveTarget() {
         guard let uid = activeTargetUID, virtualDeviceID != kAudioObjectUnknown else { return }
-        if let vol = CoreAudioHelper.getDeviceVolume(virtualDeviceID) {
+        if let vol = hal.getDeviceVolume(virtualDeviceID) {
             defaults.set(vol, forKey: keySavedVolumePrefix + uid)
         }
     }
@@ -484,7 +790,7 @@ final class AudioProxyController {
 
     private func saveCurrentMuteForActiveTarget() {
         guard let uid = activeTargetUID, virtualDeviceID != kAudioObjectUnknown else { return }
-        if let muted = CoreAudioHelper.getDeviceMuted(virtualDeviceID) {
+        if let muted = hal.getDeviceMuted(virtualDeviceID) {
             defaults.set(muted, forKey: keySavedMutePrefix + uid)
         }
     }
@@ -498,10 +804,7 @@ final class AudioProxyController {
             mElement: kAudioObjectPropertyElementMain
         )
         let devBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            guard let self = self else { return }
-            self.refreshDevices()
-            self.evaluateRouting(allowAutoTakeover: self.autoTakeoverEnabled)
-            self.notifyChanged()
+            self?.handleDevicesChanged()
         }
         systemDevicesListenerBlock = devBlock
         AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &devAddr, DispatchQueue.main, devBlock)
@@ -512,17 +815,29 @@ final class AudioProxyController {
             mElement: kAudioObjectPropertyElementMain
         )
         let defBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            guard let self = self else { return }
-            if self.isSwitchingDefault { return }
-            self.refreshDevices()
-            self.evaluateRouting(allowAutoTakeover: self.autoTakeoverEnabled)
-            self.notifyChanged()
+            self?.handleDefaultOutputChanged()
         }
         systemDefaultListenerBlock = defBlock
         AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &defAddr, DispatchQueue.main, defBlock)
+
+        let nc = NSWorkspace.shared.notificationCenter
+        let wakeNames: [Notification.Name] = [
+            NSWorkspace.didWakeNotification,
+            NSWorkspace.screensDidWakeNotification
+        ]
+        workspaceObservers = wakeNames.map { name in
+            nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.handleSystemOrScreenWake()
+            }
+        }
     }
 
     private func removeSystemListeners() {
+        let nc = NSWorkspace.shared.notificationCenter
+        for obs in workspaceObservers {
+            nc.removeObserver(obs)
+        }
+        workspaceObservers.removeAll()
         if let block = systemDevicesListenerBlock {
             var addr = AudioObjectPropertyAddress(
                 mSelector: kAudioHardwarePropertyDevices,
@@ -553,13 +868,7 @@ final class AudioProxyController {
             mElement: kAudioObjectPropertyElementMain
         )
         let ioBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            guard let self = self else { return }
-            if let targetUID = self.activeTargetUID,
-               let target = self.outputDevices.first(where: { $0.uid == targetUID }),
-               self.defaultOutputID == self.virtualDeviceID {
-                self.syncForwardingRunningState(for: target)
-                self.notifyChanged()
-            }
+            self?.handleVirtualIOChanged()
         }
         virtualIOListenerBlock = ioBlock
         AudioObjectAddPropertyListenerBlock(deviceID, &runAddr, DispatchQueue.main, ioBlock)
@@ -637,11 +946,11 @@ final class AudioProxyController {
         )
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             guard let self = self else { return }
-            let newRate = CoreAudioHelper.getNominalSampleRate(deviceID)
+            let newRate = self.hal.getNominalSampleRate(deviceID)
             self.syncVirtualSampleRate(to: newRate)
-            if let eng = self.engine, dv_engine_is_running(eng) {
-                dv_engine_stop(eng)
-                _ = dv_engine_start(eng, deviceID)
+            if self.engine.isRunning() {
+                self.engine.stop()
+                _ = self.engine.start(targetDeviceID: deviceID)
             }
             self.notifyChanged()
         }
